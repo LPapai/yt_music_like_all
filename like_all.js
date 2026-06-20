@@ -5,8 +5,32 @@
     // inside ytmusic-playlist-shelf-renderer leaves only real playlist songs.
     const SONG_SELECTOR =
         "ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer[is-playlist-detail-page]:not([hide-menu])";
-    const LIKE_BUTTON_SELECTOR = "button[aria-label='Tetszik']";
-    const MENU_BUTTON_SELECTOR = "button[aria-label='Művelet menü']";
+
+    // Structural, language-independent selectors. YT Music localizes aria-label text
+    // (e.g. Like is "Tetszik" / "Like" / 'Marcar como "Gostei"'), but the element IDs,
+    // like-status, and icon paths are identical in every UI language — confirmed across the
+    // Hungarian, English, and Brazilian-Portuguese DOM captures. Matching structure instead
+    // of text makes the script work regardless of the YT Music interface language.
+    const LIKE_RENDERER_SELECTOR = "ytmusic-like-button-renderer"; // carries like-status
+    const LIKE_BUTTON_SELECTOR = "ytmusic-like-button-renderer #button-shape-like button";
+    const MENU_BUTTON_SELECTOR = "ytmusic-menu-renderer #button-shape button"; // exact id => the 3-dot only
+    const LIKE_ICON_PATH_PREFIX = "M10.72 2.18"; // thumbs-up <path d>, used to find the like item in the popup
+
+    // Detect the YT Music UI language for the log line only — button logic never depends on it.
+    const LANG_NAMES = { hu: "Hungarian", en: "English", pt: "Portuguese" };
+    const detectLanguage = () => {
+        const raw =
+            window.yt?.config_?.HL ||
+            document.documentElement.getAttribute("lang") ||
+            navigator.language ||
+            "";
+        const base = raw.toLowerCase().split("-")[0];
+        return { code: raw || "unknown", name: LANG_NAMES[base] || "other (works regardless)" };
+    };
+    const ui = detectLanguage();
+    console.log(
+        `YT Music UI language: ${ui.name} (${ui.code}). Selecting buttons structurally — language-independent.`
+    );
 
     const LOAD_WAIT_MS = 8000; // how long to wait for more rows to stream in
     const POLL_INTERVAL_MS = 200;
@@ -59,7 +83,8 @@
 
     // YT Music virtualizes the list: a row only renders its top-level like button while it
     // is inside the active render window. Scroll the row into view + nudge hover/focus, then
-    // poll until button[aria-label='Tetszik'] appears. Returns null if it never does.
+    // poll until the structural like button (#button-shape-like) appears. Returns null if it
+    // never does.
     const revealLikeButton = async (song) => {
         song.scrollIntoView({ behavior: "instant", block: "center" });
 
@@ -83,8 +108,12 @@
         return null;
     };
 
-    // Fallback for the rare row that stays dropdown-only even when visible (e.g. row 73 in
-    // the captures): open the 3-dot menu and toggle like from the popup. Best-effort.
+    // Best-effort fallback for the rare row that stays dropdown-only even when visible: open
+    // the 3-dot menu and toggle like from the popup. UNVERIFIED — the opened popup DOM is in
+    // none of the captures, so we find the like item by its thumbs-up icon path (language-
+    // independent) rather than text, and degrade gracefully: if no like item is found we warn
+    // and skip rather than click anything ambiguous. The structural top-level path handles
+    // essentially all rows; this is only a safety net.
     // Returns true if the song ended up liked (or already was), false if we couldn't handle it.
     const likeViaDropdown = async (song) => {
         const menuButton = song.querySelector(MENU_BUTTON_SELECTOR);
@@ -95,21 +124,25 @@
         menuButton.click();
         await jitter();
 
-        // The opened menu lives in a shared popup container outside the row.
+        // The opened menu lives in a shared popup container outside the row. Find the like
+        // entry by its icon path, then climb to the clickable menu item.
         const popupItems = Array.from(
             document.querySelectorAll(
                 "ytmusic-menu-popup-renderer tp-yt-paper-listbox *, tp-yt-iron-dropdown *"
             )
         );
 
-        const likeItem = popupItems.find((el) => {
-            const label = (el.getAttribute?.("aria-label") ?? "").trim();
-            const text = el.textContent?.trim() ?? "";
-            return label === "Tetszik" || /^Tetszik$/.test(text);
-        });
+        const likeIcon = popupItems.find(
+            (el) =>
+                el.tagName === "path" &&
+                (el.getAttribute("d") ?? "").startsWith(LIKE_ICON_PATH_PREFIX)
+        );
+        const likeItem = likeIcon?.closest('[role="menuitem"], tp-yt-paper-item, button');
 
         let handled = false;
         if (likeItem) {
+            // Note: overflow-menu items may expose neither attribute, making this guard a
+            // no-op — the structural top-level read in the main loop is the real guard.
             const pressed =
                 likeItem.getAttribute?.("aria-pressed") === "true" ||
                 likeItem.getAttribute?.("aria-checked") === "true";
@@ -120,6 +153,8 @@
                 await jitter();
             }
             handled = true;
+        } else {
+            console.warn("No like item found in dropdown popup (unsupported layout) - skipping.");
         }
 
         // Close the popup so it doesn't block the next row.
@@ -216,8 +251,11 @@
         processedSongs.add(songKey);
         processedCount += 1;
 
-        const isLiked = likeButton.getAttribute("aria-pressed") === "true";
-        console.log(processedCount, label, "- isLiked:", likeButton.getAttribute("aria-pressed"));
+        // Prefer the renderer's like-status (LIKE | INDIFFERENT | DISLIKE) as the source of
+        // truth; fall back to aria-pressed on the button. Both are language-independent.
+        const likeStatus = nextSong.querySelector(LIKE_RENDERER_SELECTOR)?.getAttribute("like-status");
+        const isLiked = likeStatus === "LIKE" || likeButton.getAttribute("aria-pressed") === "true";
+        console.log(processedCount, label, "- like-status:", likeStatus ?? "(unknown)");
 
         if (!isLiked) {
             likeButton.click();
